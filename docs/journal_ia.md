@@ -1,0 +1,5 @@
+# Journal d'usage de l'IA
+
+| Date et étape | Outil IA et objectif du prompt | Ce que j'ai retenu | Ce que j'ai vérifié, modifié ou rejeté |
+| --- | --- | --- | --- |
+| 29/12/2026 - Fiche 1 : Préparation de l'environnement et du state | Gemini : rédiger `.gitignore` et écrire `scripts/create_bucket.sh` | Exclure `.terraform/`, `*.tfstate*` et les secrets dans `.gitignore` tout en gardant les `.tfvars`. L'unicité mondiale des noms S3, l'absence de `LocationConstraint` en `us-east-1` et les 3 réglages de sécurité S3 (blocage public, versionnement, chiffrement AES-256). | J'ai vérifié les commandes et options dans la documentation officielle, résolu le conflit WSL en exécutant le script sous Git Bash, adapté le préfixe en `heh-coralie` suite à `BucketAlreadyExists`, puis contrôlé chaque bucket avec `aws s3 ls`. |
