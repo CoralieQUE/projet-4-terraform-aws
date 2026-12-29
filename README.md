@@ -18,3 +18,17 @@ Les buckets d'état sont créés et sécurisés une seule fois avant le premier 
 
 ```bash
 bash scripts/create_bucket.sh
+```
+
+## Architecture Terraform (Fiche 2)
+
+Le code est découpé en deux composants indépendants (chacun avec son propre état S3) et un module réutilisable :
+
+- `terraform/environments/<env>/network` : VPC, sous-réseaux publics/privés sur 2 AZ, Internet Gateway et NAT Gateway(s) via `terraform-aws-modules/vpc/aws`.
+- `terraform/modules/application` : module réutilisable (AMI Amazon Linux 2023 via SSM, Security Group HTTP uniquement, instance EC2 avec `user_data` Nginx).
+- `terraform/environments/<env>/application` : lit les sorties réseau via `terraform_remote_state` et appelle le module `application`.
+
+### Ordre d'exécution local (`dev`)
+
+- **Déploiement :** `network` puis `application`
+- **Destruction :** `application` puis `network`
