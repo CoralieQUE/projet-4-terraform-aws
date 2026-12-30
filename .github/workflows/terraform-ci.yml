@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: write
 
 jobs:
   terraform-ci:
@@ -39,6 +40,7 @@ jobs:
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: "1.17.2"
+          terraform_wrapper: false
 
       - name: Vérification du formatage (terraform fmt)
         id: fmt
@@ -48,12 +50,20 @@ jobs:
       - name: Initialisation (terraform init)
         id: init
         continue-on-error: true
-        run: terraform init -no-color
+        run: terraform init -no-color -input=false
 
       - name: Validation (terraform validate)
         id: validate
         continue-on-error: true
         run: terraform validate -no-color
+
+      - name: Génération du plan (terraform plan)
+        id: plan
+        if: steps.init.outcome == 'success' && steps.validate.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          terraform plan -no-color -input=false 2>&1 | tee /tmp/plan.txt
 
       - name: Installation de Checkov
         run: |
@@ -63,7 +73,9 @@ jobs:
       - name: Analyse de sécurité (Checkov)
         id: checkov
         continue-on-error: true
-        run: /tmp/checkov-venv/bin/checkov -d . --framework terraform --compact --quiet
+        run: |
+          set -o pipefail
+          /tmp/checkov-venv/bin/checkov -d . --framework terraform --compact --quiet 2>&1 | tee /tmp/checkov.txt
 
       - name: Installation d'Infracost
         uses: infracost/actions/setup@v3
@@ -73,14 +85,104 @@ jobs:
       - name: Estimation des coûts (Infracost)
         id: infracost
         continue-on-error: true
-        run: infracost breakdown --path . --format table
+        run: |
+          set -o pipefail
+          infracost breakdown --path . --format table 2>&1 | tee /tmp/infracost.txt
 
-      - name: Vérification finale (Phase 1)
+      - name: Publication du commentaire sur la PR
+        if: always()
+        uses: actions/github-script@v7
+        env:
+          COMPONENT: ${{ matrix.component }}
+          FMT_OUTCOME: ${{ steps.fmt.outcome }}
+          INIT_OUTCOME: ${{ steps.init.outcome }}
+          VALIDATE_OUTCOME: ${{ steps.validate.outcome }}
+          PLAN_OUTCOME: ${{ steps.plan.outcome }}
+          CHECKOV_OUTCOME: ${{ steps.checkov.outcome }}
+          INFRACOST_OUTCOME: ${{ steps.infracost.outcome }}
+        with:
+          script: |
+            const fs = require('fs');
+
+            const stripAnsi = (str) => str.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, '');
+            const readFileSafe = (filePath, maxLen = 45000) => {
+              if (!fs.existsSync(filePath)) return '';
+              const content = stripAnsi(fs.readFileSync(filePath, 'utf8')).trim();
+              if (content.length > maxLen) {
+                return content.slice(0, maxLen) + '\n\n... (sortie tronquée pour respecter la limite GitHub)';
+              }
+              return content;
+            };
+
+            const icon = (outcome) => {
+              if (outcome === 'success') return '✅ Succès';
+              if (outcome === 'failure') return '❌ Échec';
+              return '⏭️ Ignoré';
+            };
+
+            const component = process.env.COMPONENT;
+            const marker = `<!-- terraform-ci:${component} -->`;
+
+            const planOut = readFileSafe('/tmp/plan.txt', 45000);
+            const checkovOut = readFileSafe('/tmp/checkov.txt', 10000);
+            const infracostOut = readFileSafe('/tmp/infracost.txt', 8000);
+
+            let body = `${marker}\n`;
+            body += `### Terraform CI — \`${component}\`\n\n`;
+            body += `| Étape | Statut |\n`;
+            body += `| --- | --- |\n`;
+            body += `| Format et style (\`terraform fmt\`) | ${icon(process.env.FMT_OUTCOME)} |\n`;
+            body += `| Initialisation (\`terraform init\`) | ${icon(process.env.INIT_OUTCOME)} |\n`;
+            body += `| Validation (\`terraform validate\`) | ${icon(process.env.VALIDATE_OUTCOME)} |\n`;
+            body += `| Analyse de sécurité (\`Checkov\`) | ${icon(process.env.CHECKOV_OUTCOME)} |\n`;
+            body += `| Estimation des coûts (\`Infracost\`) | ${icon(process.env.INFRACOST_OUTCOME)} |\n`;
+            body += `| Plan (\`terraform plan\`) | ${icon(process.env.PLAN_OUTCOME)} |\n\n`;
+
+            if (process.env.CHECKOV_OUTCOME !== 'success' && checkovOut) {
+              body += `#### Règles Checkov en échec\n\n\`\`\`text\n${checkovOut}\n\`\`\`\n\n`;
+            }
+
+            if (infracostOut) {
+              body += `<details>\n<summary>Estimation des coûts mensuels (Infracost)</summary>\n\n\`\`\`text\n${infracostOut}\n\`\`\`\n\n</details>\n\n`;
+            }
+
+            if (planOut) {
+              body += `<details>\n<summary>Afficher le Terraform Plan</summary>\n\n\`\`\`hcl\n${planOut}\n\`\`\`\n\n</details>\n\n`;
+            }
+
+            body += `*Déclenché par @${context.actor} sur le commit \`${context.sha.slice(0, 7)}\`*`;
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+
+      - name: Vérification finale
         run: |
           if [ "${{ steps.fmt.outcome }}" != "success" ] || \
              [ "${{ steps.init.outcome }}" != "success" ] || \
              [ "${{ steps.validate.outcome }}" != "success" ] || \
+             [ "${{ steps.plan.outcome }}" != "success" ] || \
              [ "${{ steps.checkov.outcome }}" != "success" ]; then
-            echo "Au moins une étape obligatoire (fmt, init, validate ou Checkov) a échoué."
+            echo "Au moins une étape obligatoire (fmt, init, validate, plan ou Checkov) a échoué."
             exit 1
           fi
