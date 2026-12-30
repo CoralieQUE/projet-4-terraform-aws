@@ -63,3 +63,21 @@ L'ajout de l'environnement `staging` a nécessité :
 - L'ajout manuel de 2 chemins dans la matrice fixe de `.github/workflows/terraform-ci.yml`.
 - La duplication complète de 2 jobs (~160 lignes) dans `.github/workflows/terraform-cd.yml`.
 - Un déploiement en deux Pull Requests (`network` puis `application`) car la CI statique planifie tous les composants à chaque PR, même ceux non modifiés.
+
+## Pipelines dynamiques et environnement `prod` (Fiche 5)
+
+### Source d'inspiration et adaptations
+Les workflows dynamiques `.github/workflows/terraform-ci.yml` et `.github/workflows/terraform-cd.yml` s'inspirent de l'article :
+> *« The only Terraform pipeline you will ever need »* — Zencore  
+> https://medium.com/zencore/the-only-terraform-pipeline-you-will-ever-need-github-actions-for-multi-environment-deployments-a2cb25d72473
+
+Adaptations réalisées pour ce projet :
+- **Unité de déploiement :** tout dossier `terraform/environments/<env>/<composant>` existant et contenant au moins un fichier `*.tf`. Toute modification hors de `terraform/environments/` (`README.md`, workflows, `terraform/modules/application/`) renvoie une liste vide `[]` et saute les jobs Terraform.
+- **Détection dynamique (`detect`) :** script Python natif sur `git diff --name-only` (`origin/<base_ref>...HEAD` en CI, `before..sha` en CD) produisant un tableau JSON regroupé par environnement.
+- **Matrice par environnement et ordre `network` → `application` :** la matrice lance un job indépendant par environnement touché (`fail-fast: false`), dans lequel `network` s'exécute avant `application`. Si `network` échoue, `application` du même environnement n'est pas exécuté, sans bloquer les autres environnements.
+- **Authentification :** conservation des secrets temporaires AWS Academy Learner Lab (OIDC / Workload Identity Federation non disponibles dans ce contexte).
+- **CI dynamique :** commentaire complet par composant via `actions/github-script` (y compris en cas d'échec), estimation **Infracost** exécutée sur `network` (NAT Gateways) et `application` (EC2/EBS), et job de synthèse `Synthèse CI (alls-green)` adapté avec `allowed-skips: terraform-ci`.
+- **CD dynamique :** nommage d'artefact unique sans `/` (`tfplan-<env>-<composant>-<run_id>`, rétention 5 jours), rattachement dynamique aux GitHub Environments (`environment: ${{ matrix.target.env }}`) et approbation manuelle `trstringer/manual-approval` déclenchée automatiquement uniquement lorsque `matrix.target.env == 'prod'`.
+
+### Déploiement de `prod` et gestion des coûts
+L'environnement `prod` (`10.30.0.0/16`, `single_nat_gateway = false` soit 2 NAT Gateways, `t3.medium`, bucket `heh-coralie-tfstate-prod`) a été ajouté et déployé automatiquement par les pipelines dynamiques **sans aucune modification des workflows**, puis vérifié (HTTP `heh - prod` + console/CLI AWS) et détruit dans l'ordre inverse (`application` puis `network`) pour éviter tout coût continu.
