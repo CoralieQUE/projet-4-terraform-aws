@@ -10,25 +10,83 @@ permissions:
   pull-requests: write
 
 jobs:
+  # 4.2 Détection des composants modifiés, regroupés par environnement pour 4.4
+  detect:
+    name: Détection des composants modifiés
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.detect.outputs.targets }}
+      has_changes: ${{ steps.detect.outputs.has_changes }}
+
+    steps:
+      - name: Récupération de l'historique Git
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Identifier les environnements et composants modifiés (JSON)
+        id: detect
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          python3 - <<'EOF'
+          import glob, json, os, subprocess
+
+          base_ref = os.environ["BASE_REF"]
+          diff = subprocess.check_output(
+              ["git", "diff", "--name-only", f"origin/{base_ref}...HEAD"],
+              text=True,
+          ).splitlines()
+
+          envs = {}
+          for path in diff:
+              parts = path.split("/")
+              if len(parts) >= 4 and parts[0] == "terraform" and parts[1] == "environments":
+                  env_name, comp_name = parts[2], parts[3]
+                  comp_dir = f"terraform/environments/{env_name}/{comp_name}"
+                  if os.path.isdir(comp_dir) and glob.glob(f"{comp_dir}/*.tf"):
+                      envs.setdefault(
+                          env_name,
+                          {"env": env_name, "has_network": False, "has_application": False},
+                      )
+                      if comp_name == "network":
+                          envs[env_name]["has_network"] = True
+                      elif comp_name == "application":
+                          envs[env_name]["has_application"] = True
+
+          targets = [envs[k] for k in sorted(envs.keys())]
+          has_changes = "true" if targets else "false"
+          print("Fichiers modifiés :", diff)
+          print("Cibles CI détectées (JSON) :", json.dumps(targets))
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"targets={json.dumps(targets)}\n")
+              out.write(f"has_changes={has_changes}\n")
+          EOF
+
+  # 4.3 & 4.4 Matrice par environnement (indépendants) avec ordre strict network -> application
   terraform-ci:
-    name: CI (${{ matrix.component }})
+    name: CI (${{ matrix.target.env }})
+    needs: detect
+    if: needs.detect.outputs.has_changes == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        component:
-          - terraform/environments/dev/network
-          - terraform/environments/dev/application
-          - terraform/environments/staging/network
-          - terraform/environments/staging/application
-
-    defaults:
-      run:
-        working-directory: ${{ matrix.component }}
+        target: ${{ fromJson(needs.detect.outputs.targets) }}
 
     steps:
       - name: Récupération du code source
         uses: actions/checkout@v4
+
+      - name: Déduire le contexte de l'environnement et les noms d'artefacts
+        env:
+          ENV_NAME: ${{ matrix.target.env }}
+        run: |
+          echo "ENVIRONMENT=${ENV_NAME}" >> "$GITHUB_ENV"
+          echo "NET_ARTIFACT=tfplan-${ENV_NAME}-network-${GITHUB_RUN_ID}" >> "$GITHUB_ENV"
+          echo "APP_ARTIFACT=tfplan-${ENV_NAME}-application-${GITHUB_RUN_ID}" >> "$GITHUB_ENV"
+          echo "Environnement : ${ENV_NAME}"
 
       - name: Configuration des identifiants AWS
         uses: aws-actions/configure-aws-credentials@v4
@@ -44,95 +102,102 @@ jobs:
           terraform_version: "1.17.2"
           terraform_wrapper: false
 
-      - name: Vérification du formatage (terraform fmt)
-        id: fmt
-        continue-on-error: true
-        run: terraform fmt -check -recursive
-
-      - name: Initialisation (terraform init)
-        id: init
-        continue-on-error: true
-        run: terraform init -no-color -input=false
-
-      - name: Validation (terraform validate)
-        id: validate
-        continue-on-error: true
-        run: terraform validate -no-color
-
-      - name: Génération du plan (terraform plan)
-        id: plan
-        if: steps.init.outcome == 'success' && steps.validate.outcome == 'success'
-        continue-on-error: true
-        run: |
-          set -o pipefail
-          terraform plan -no-color -input=false 2>&1 | tee /tmp/plan.txt
-
       - name: Installation de Checkov
         run: |
           python3 -m venv /tmp/checkov-venv
           /tmp/checkov-venv/bin/pip install --quiet checkov
-
-      - name: Analyse de sécurité (Checkov)
-        id: checkov
-        continue-on-error: true
-        run: |
-          set -o pipefail
-          /tmp/checkov-venv/bin/checkov -d . --framework terraform --compact --quiet 2>&1 | tee /tmp/checkov.txt
 
       - name: Installation d'Infracost
         uses: infracost/actions/setup@v3
         with:
           api-key: ${{ secrets.INFRACOST_API_KEY }}
 
-      - name: Estimation des coûts (Infracost)
-        id: infracost
+      # =====================================================================
+      # 1. COMPOSANT NETWORK (exécuté en premier si modifié)
+      # =====================================================================
+      - name: "[network] Vérification du formatage (terraform fmt)"
+        id: net_fmt
+        if: matrix.target.has_network == true
+        working-directory: terraform/environments/${{ matrix.target.env }}/network
+        continue-on-error: true
+        run: terraform fmt -check -recursive
+
+      - name: "[network] Initialisation (terraform init)"
+        id: net_init
+        if: matrix.target.has_network == true
+        working-directory: terraform/environments/${{ matrix.target.env }}/network
+        continue-on-error: true
+        run: terraform init -no-color -input=false
+
+      - name: "[network] Validation (terraform validate)"
+        id: net_validate
+        if: matrix.target.has_network == true
+        working-directory: terraform/environments/${{ matrix.target.env }}/network
+        continue-on-error: true
+        run: terraform validate -no-color
+
+      - name: "[network] Génération du plan (terraform plan)"
+        id: net_plan
+        if: matrix.target.has_network == true && steps.net_init.outcome == 'success' && steps.net_validate.outcome == 'success'
+        working-directory: terraform/environments/${{ matrix.target.env }}/network
         continue-on-error: true
         run: |
           set -o pipefail
-          infracost breakdown --path . --format table 2>&1 | tee /tmp/infracost.txt
+          terraform plan -no-color -input=false 2>&1 | tee /tmp/net-plan.txt
 
-      - name: Publication du commentaire sur la PR
-        if: always()
+      - name: "[network] Analyse de sécurité (Checkov)"
+        id: net_checkov
+        if: matrix.target.has_network == true
+        working-directory: terraform/environments/${{ matrix.target.env }}/network
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          /tmp/checkov-venv/bin/checkov -d . --framework terraform --compact --quiet 2>&1 | tee /tmp/net-checkov.txt
+
+      - name: "[network] Estimation des coûts (Infracost)"
+        id: net_infracost
+        if: matrix.target.has_network == true
+        working-directory: terraform/environments/${{ matrix.target.env }}/network
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          infracost breakdown --path . --format table 2>&1 | tee /tmp/net-infracost.txt
+
+      - name: "[network] Publication du commentaire sur la PR"
+        if: always() && matrix.target.has_network == true && steps.net_fmt.outcome != 'skipped'
         uses: actions/github-script@v7
         env:
-          COMPONENT: ${{ matrix.component }}
-          FMT_OUTCOME: ${{ steps.fmt.outcome }}
-          INIT_OUTCOME: ${{ steps.init.outcome }}
-          VALIDATE_OUTCOME: ${{ steps.validate.outcome }}
-          PLAN_OUTCOME: ${{ steps.plan.outcome }}
-          CHECKOV_OUTCOME: ${{ steps.checkov.outcome }}
-          INFRACOST_OUTCOME: ${{ steps.infracost.outcome }}
+          COMPONENT: terraform/environments/${{ matrix.target.env }}/network
+          FMT_OUTCOME: ${{ steps.net_fmt.outcome }}
+          INIT_OUTCOME: ${{ steps.net_init.outcome }}
+          VALIDATE_OUTCOME: ${{ steps.net_validate.outcome }}
+          PLAN_OUTCOME: ${{ steps.net_plan.outcome }}
+          CHECKOV_OUTCOME: ${{ steps.net_checkov.outcome }}
+          INFRACOST_OUTCOME: ${{ steps.net_infracost.outcome }}
+          PLAN_FILE: /tmp/net-plan.txt
+          CHECKOV_FILE: /tmp/net-checkov.txt
+          INFRACOST_FILE: /tmp/net-infracost.txt
         with:
           script: |
             const fs = require('fs');
-
             const stripAnsi = (str) => str.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, '');
             const readFileSafe = (filePath, maxLen = 45000) => {
               if (!fs.existsSync(filePath)) return '';
               const content = stripAnsi(fs.readFileSync(filePath, 'utf8')).trim();
-              if (content.length > maxLen) {
-                return content.slice(0, maxLen) + '\n\n... (sortie tronquée pour respecter la limite GitHub)';
-              }
-              return content;
+              return content.length > maxLen
+                ? content.slice(0, maxLen) + '\n\n... (sortie tronquée)'
+                : content;
             };
-
-            const icon = (outcome) => {
-              if (outcome === 'success') return '✅ Succès';
-              if (outcome === 'failure') return '❌ Échec';
-              return '⏭️ Ignoré';
-            };
+            const icon = (o) => (o === 'success' ? '✅ Succès' : o === 'failure' ? '❌ Échec' : '⏭️ Ignoré');
 
             const component = process.env.COMPONENT;
             const marker = `<!-- terraform-ci:${component} -->`;
+            const planOut = readFileSafe(process.env.PLAN_FILE, 45000);
+            const checkovOut = readFileSafe(process.env.CHECKOV_FILE, 10000);
+            const infracostOut = readFileSafe(process.env.INFRACOST_FILE, 8000);
 
-            const planOut = readFileSafe('/tmp/plan.txt', 45000);
-            const checkovOut = readFileSafe('/tmp/checkov.txt', 10000);
-            const infracostOut = readFileSafe('/tmp/infracost.txt', 8000);
-
-            let body = `${marker}\n`;
-            body += `### Terraform CI — \`${component}\`\n\n`;
-            body += `| Étape | Statut |\n`;
-            body += `| --- | --- |\n`;
+            let body = `${marker}\n### Terraform CI — \`${component}\`\n\n`;
+            body += `| Étape | Statut |\n| --- | --- |\n`;
             body += `| Format et style (\`terraform fmt\`) | ${icon(process.env.FMT_OUTCOME)} |\n`;
             body += `| Initialisation (\`terraform init\`) | ${icon(process.env.INIT_OUTCOME)} |\n`;
             body += `| Validation (\`terraform validate\`) | ${icon(process.env.VALIDATE_OUTCOME)} |\n`;
@@ -143,15 +208,12 @@ jobs:
             if (process.env.CHECKOV_OUTCOME !== 'success' && checkovOut) {
               body += `#### Règles Checkov en échec\n\n\`\`\`text\n${checkovOut}\n\`\`\`\n\n`;
             }
-
             if (infracostOut) {
               body += `<details>\n<summary>Estimation des coûts mensuels (Infracost)</summary>\n\n\`\`\`text\n${infracostOut}\n\`\`\`\n\n</details>\n\n`;
             }
-
             if (planOut) {
               body += `<details>\n<summary>Afficher le Terraform Plan</summary>\n\n\`\`\`hcl\n${planOut}\n\`\`\`\n\n</details>\n\n`;
             }
-
             body += `*Déclenché par @${context.actor} sur le commit \`${context.sha.slice(0, 7)}\`*`;
 
             const { data: comments } = await github.rest.issues.listComments({
@@ -159,9 +221,7 @@ jobs:
               repo: context.repo.repo,
               issue_number: context.issue.number,
             });
-
             const existing = comments.find((c) => c.body && c.body.includes(marker));
-
             if (existing) {
               await github.rest.issues.updateComment({
                 owner: context.repo.owner,
@@ -178,21 +238,164 @@ jobs:
               });
             }
 
-      - name: Vérification finale
+      # Barrière 4.4 : si network échoue, le job s'arrête ici et application ne s'exécute pas
+      - name: "[network] Vérification finale"
+        id: net_check
+        if: matrix.target.has_network == true
         run: |
-          if [ "${{ steps.fmt.outcome }}" != "success" ] || \
-             [ "${{ steps.init.outcome }}" != "success" ] || \
-             [ "${{ steps.validate.outcome }}" != "success" ] || \
-             [ "${{ steps.plan.outcome }}" != "success" ] || \
-             [ "${{ steps.checkov.outcome }}" != "success" ]; then
-            echo "Au moins une étape obligatoire (fmt, init, validate, plan ou Checkov) a échoué."
+          if [ "${{ steps.net_fmt.outcome }}" != "success" ] || \
+             [ "${{ steps.net_init.outcome }}" != "success" ] || \
+             [ "${{ steps.net_validate.outcome }}" != "success" ] || \
+             [ "${{ steps.net_plan.outcome }}" != "success" ] || \
+             [ "${{ steps.net_checkov.outcome }}" != "success" ]; then
+            echo "Échec sur network : le composant application de cet environnement ne sera pas exécuté."
             exit 1
           fi
 
+      # =====================================================================
+      # 2. COMPOSANT APPLICATION (exécuté seulement si modifié ET network OK)
+      # =====================================================================
+      - name: "[application] Vérification du formatage (terraform fmt)"
+        id: app_fmt
+        if: matrix.target.has_application == true
+        working-directory: terraform/environments/${{ matrix.target.env }}/application
+        continue-on-error: true
+        run: terraform fmt -check -recursive
+
+      - name: "[application] Initialisation (terraform init)"
+        id: app_init
+        if: matrix.target.has_application == true
+        working-directory: terraform/environments/${{ matrix.target.env }}/application
+        continue-on-error: true
+        run: terraform init -no-color -input=false
+
+      - name: "[application] Validation (terraform validate)"
+        id: app_validate
+        if: matrix.target.has_application == true
+        working-directory: terraform/environments/${{ matrix.target.env }}/application
+        continue-on-error: true
+        run: terraform validate -no-color
+
+      - name: "[application] Génération du plan (terraform plan)"
+        id: app_plan
+        if: matrix.target.has_application == true && steps.app_init.outcome == 'success' && steps.app_validate.outcome == 'success'
+        working-directory: terraform/environments/${{ matrix.target.env }}/application
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          terraform plan -no-color -input=false 2>&1 | tee /tmp/app-plan.txt
+
+      - name: "[application] Analyse de sécurité (Checkov)"
+        id: app_checkov
+        if: matrix.target.has_application == true
+        working-directory: terraform/environments/${{ matrix.target.env }}/application
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          /tmp/checkov-venv/bin/checkov -d . --framework terraform --compact --quiet 2>&1 | tee /tmp/app-checkov.txt
+
+      - name: "[application] Estimation des coûts (Infracost)"
+        id: app_infracost
+        if: matrix.target.has_application == true
+        working-directory: terraform/environments/${{ matrix.target.env }}/application
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          infracost breakdown --path . --format table 2>&1 | tee /tmp/app-infracost.txt
+
+      - name: "[application] Publication du commentaire sur la PR"
+        if: always() && matrix.target.has_application == true && steps.app_fmt.outcome != 'skipped'
+        uses: actions/github-script@v7
+        env:
+          COMPONENT: terraform/environments/${{ matrix.target.env }}/application
+          FMT_OUTCOME: ${{ steps.app_fmt.outcome }}
+          INIT_OUTCOME: ${{ steps.app_init.outcome }}
+          VALIDATE_OUTCOME: ${{ steps.app_validate.outcome }}
+          PLAN_OUTCOME: ${{ steps.app_plan.outcome }}
+          CHECKOV_OUTCOME: ${{ steps.app_checkov.outcome }}
+          INFRACOST_OUTCOME: ${{ steps.app_infracost.outcome }}
+          PLAN_FILE: /tmp/app-plan.txt
+          CHECKOV_FILE: /tmp/app-checkov.txt
+          INFRACOST_FILE: /tmp/app-infracost.txt
+        with:
+          script: |
+            const fs = require('fs');
+            const stripAnsi = (str) => str.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, '');
+            const readFileSafe = (filePath, maxLen = 45000) => {
+              if (!fs.existsSync(filePath)) return '';
+              const content = stripAnsi(fs.readFileSync(filePath, 'utf8')).trim();
+              return content.length > maxLen
+                ? content.slice(0, maxLen) + '\n\n... (sortie tronquée)'
+                : content;
+            };
+            const icon = (o) => (o === 'success' ? '✅ Succès' : o === 'failure' ? '❌ Échec' : '⏭️ Ignoré');
+
+            const component = process.env.COMPONENT;
+            const marker = `<!-- terraform-ci:${component} -->`;
+            const planOut = readFileSafe(process.env.PLAN_FILE, 45000);
+            const checkovOut = readFileSafe(process.env.CHECKOV_FILE, 10000);
+            const infracostOut = readFileSafe(process.env.INFRACOST_FILE, 8000);
+
+            let body = `${marker}\n### Terraform CI — \`${component}\`\n\n`;
+            body += `| Étape | Statut |\n| --- | --- |\n`;
+            body += `| Format et style (\`terraform fmt\`) | ${icon(process.env.FMT_OUTCOME)} |\n`;
+            body += `| Initialisation (\`terraform init\`) | ${icon(process.env.INIT_OUTCOME)} |\n`;
+            body += `| Validation (\`terraform validate\`) | ${icon(process.env.VALIDATE_OUTCOME)} |\n`;
+            body += `| Analyse de sécurité (\`Checkov\`) | ${icon(process.env.CHECKOV_OUTCOME)} |\n`;
+            body += `| Estimation des coûts (\`Infracost\`) | ${icon(process.env.INFRACOST_OUTCOME)} |\n`;
+            body += `| Plan (\`terraform plan\`) | ${icon(process.env.PLAN_OUTCOME)} |\n\n`;
+
+            if (process.env.CHECKOV_OUTCOME !== 'success' && checkovOut) {
+              body += `#### Règles Checkov en échec\n\n\`\`\`text\n${checkovOut}\n\`\`\`\n\n`;
+            }
+            if (infracostOut) {
+              body += `<details>\n<summary>Estimation des coûts mensuels (Infracost)</summary>\n\n\`\`\`text\n${infracostOut}\n\`\`\`\n\n</details>\n\n`;
+            }
+            if (planOut) {
+              body += `<details>\n<summary>Afficher le Terraform Plan</summary>\n\n\`\`\`hcl\n${planOut}\n\`\`\`\n\n</details>\n\n`;
+            }
+            body += `*Déclenché par @${context.actor} sur le commit \`${context.sha.slice(0, 7)}\`*`;
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+
+      - name: "[application] Vérification finale"
+        if: matrix.target.has_application == true
+        run: |
+          if [ "${{ steps.app_fmt.outcome }}" != "success" ] || \
+             [ "${{ steps.app_init.outcome }}" != "success" ] || \
+             [ "${{ steps.app_validate.outcome }}" != "success" ] || \
+             [ "${{ steps.app_plan.outcome }}" != "success" ] || \
+             [ "${{ steps.app_checkov.outcome }}" != "success" ]; then
+            echo "Échec sur le composant application."
+            exit 1
+          fi
+
+  # 4.5 Job de synthèse unique (seul statut exigé par la protection de main)
   alls-green:
     name: Synthèse CI (alls-green)
     if: always()
     needs:
+      - detect
       - terraform-ci
     runs-on: ubuntu-latest
     steps:
@@ -200,3 +403,4 @@ jobs:
         uses: re-actors/alls-green@release/v1
         with:
           jobs: ${{ toJSON(needs) }}
+          allowed-skips: terraform-ci
