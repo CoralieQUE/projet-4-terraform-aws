@@ -63,12 +63,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        component:
-          - terraform/environments/dev/network
-          - terraform/environments/dev/application
-          - terraform/environments/staging/network
-          - terraform/environments/staging/application
-
+        component: ${{ fromJson(needs.detect.outputs.components) }}
     defaults:
       run:
         working-directory: ${{ matrix.component }}
@@ -76,6 +71,22 @@ jobs:
     steps:
       - name: Récupération du code source
         uses: actions/checkout@v4
+
+      - name: Déduire l'environnement et le nom d'artefact depuis le chemin
+        env:
+          COMPONENT_PATH: ${{ matrix.component }}
+        run: |
+          ENVIRONMENT=$(echo "${COMPONENT_PATH}" | cut -d'/' -f3)
+          COMPONENT_NAME=$(echo "${COMPONENT_PATH}" | cut -d'/' -f4)
+          ARTIFACT_NAME="tfplan-${ENVIRONMENT}-${COMPONENT_NAME}-${GITHUB_RUN_ID}"
+
+          echo "ENVIRONMENT=${ENVIRONMENT}" >> "$GITHUB_ENV"
+          echo "COMPONENT_NAME=${COMPONENT_NAME}" >> "$GITHUB_ENV"
+          echo "ARTIFACT_NAME=${ARTIFACT_NAME}" >> "$GITHUB_ENV"
+
+          echo "Composant      : ${COMPONENT_PATH}"
+          echo "Environnement  : ${ENVIRONMENT}"
+          echo "Nom d'artefact : ${ARTIFACT_NAME}"
 
       - name: Configuration des identifiants AWS
         uses: aws-actions/configure-aws-credentials@v4
