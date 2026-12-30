@@ -1,3 +1,5 @@
+# test scenario 4.7 dev/application
+
 variable "project" {
   description = "Nom du projet utilisé comme préfixe de nommage et titre de la page Nginx"
   type        = string
