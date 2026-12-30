@@ -1,0 +1,188 @@
+name: Terraform CD
+
+on:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: terraform-cd-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-dev-network:
+    name: CD (terraform/environments/dev/network)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    env:
+      ENVIRONMENT: dev
+      COMPONENT: terraform/environments/dev/network
+    defaults:
+      run:
+        working-directory: terraform/environments/dev/network
+
+    steps:
+      - name: Récupération du code source
+        uses: actions/checkout@v4
+
+      - name: Configuration des identifiants AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: us-east-1
+
+      - name: Installation de Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.2"
+          terraform_wrapper: false
+
+      - name: Initialisation (terraform init)
+        run: terraform init -no-color -input=false
+
+      - name: Génération et affichage du plan (terraform plan -out)
+        run: |
+          terraform plan -out=tfplan -no-color -input=false
+          {
+            echo "### Terraform Plan — \`${COMPONENT}\`"
+            echo ""
+            echo "<details><summary>Afficher le plan enregistré (tfplan)</summary>"
+            echo ""
+            echo '```hcl'
+            terraform show -no-color tfplan
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Conservation du plan comme artefact (durée limitée)
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-dev-network-${{ github.run_id }}
+          path: terraform/environments/dev/network/tfplan
+          retention-days: 5
+
+      - name: Approbation manuelle du déploiement (prod uniquement)
+        if: env.ENVIRONMENT == 'prod' || env.ENVIRONMENT == 'dev'
+        timeout-minutes: 10
+        uses: trstringer/manual-approval@v1
+        with:
+          secret: ${{ github.token }}
+          approvers: CoralieQUE
+          minimum-approvals: 1
+          issue-title: "[Approbation CD] Déploiement de terraform/environments/dev/network"
+          issue-body: |
+            Demande d'approbation pour déployer **terraform/environments/dev/network** (environnement : `dev`).
+
+            - **Commit :** `${{ github.sha }}`
+            - **Exécution & plan :** ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+            Consultez le plan dans le résumé du workflow (ou l'artefact `tfplan-dev-network-${{ github.run_id }}`), puis répondez `approved` pour lancer `terraform apply` ou `denied` pour annuler.
+
+      - name: Déploiement à partir du plan enregistré (terraform apply)
+        run: terraform apply -auto-approve -no-color -input=false tfplan
+
+      - name: Vérification et sauvegarde des outputs dans le résumé
+        run: |
+          {
+            echo "### Résultat du déploiement — \`${COMPONENT}\`"
+            echo ""
+            echo '```hcl'
+            terraform output -no-color
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-dev-application:
+    name: CD (terraform/environments/dev/application)
+    needs: deploy-dev-network
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    env:
+      ENVIRONMENT: dev
+      COMPONENT: terraform/environments/dev/application
+    defaults:
+      run:
+        working-directory: terraform/environments/dev/application
+
+    steps:
+      - name: Récupération du code source
+        uses: actions/checkout@v4
+
+      - name: Configuration des identifiants AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: us-east-1
+
+      - name: Installation de Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.2"
+          terraform_wrapper: false
+
+      - name: Initialisation (terraform init)
+        run: terraform init -no-color -input=false
+
+      - name: Génération et affichage du plan (terraform plan -out)
+        run: |
+          terraform plan -out=tfplan -no-color -input=false
+          {
+            echo "### Terraform Plan — \`${COMPONENT}\`"
+            echo ""
+            echo "<details><summary>Afficher le plan enregistré (tfplan)</summary>"
+            echo ""
+            echo '```hcl'
+            terraform show -no-color tfplan
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Conservation du plan comme artefact (durée limitée)
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-dev-application-${{ github.run_id }}
+          path: terraform/environments/dev/application/tfplan
+          retention-days: 5
+
+      - name: Approbation manuelle du déploiement (prod uniquement)
+        if: env.ENVIRONMENT == 'prod' || env.ENVIRONMENT == 'dev'
+        timeout-minutes: 10
+        uses: trstringer/manual-approval@v1
+        with:
+          secret: ${{ github.token }}
+          approvers: CoralieQUE
+          minimum-approvals: 1
+          issue-title: "[Approbation CD] Déploiement de terraform/environments/dev/application"
+          issue-body: |
+            Demande d'approbation pour déployer **terraform/environments/dev/application** (environnement : `dev`).
+
+            - **Commit :** `${{ github.sha }}`
+            - **Exécution & plan :** ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+            Consultez le plan dans le résumé du workflow (ou l'artefact `tfplan-dev-application-${{ github.run_id }}`), puis répondez `approved` pour lancer `terraform apply` ou `denied` pour annuler.
+
+      - name: Déploiement à partir du plan enregistré (terraform apply)
+        run: terraform apply -auto-approve -no-color -input=false tfplan
+
+      - name: Vérification et sauvegarde des outputs dans le résumé
+        run: |
+          APP_URL=$(terraform output -raw application_url)
+          {
+            echo "### Résultat du déploiement — \`${COMPONENT}\`"
+            echo ""
+            echo "- **URL Nginx :** ${APP_URL}"
+            echo ""
+            echo '```hcl'
+            terraform output -no-color
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
