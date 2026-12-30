@@ -19,6 +19,7 @@ jobs:
         component:
           - terraform/environments/dev/network
           - terraform/environments/dev/application
+          - terraform/environments/staging/network
 
     defaults:
       run:
