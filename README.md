@@ -45,3 +45,21 @@ Le workflow `.github/workflows/terraform-ci.yml` se déclenche à chaque Pull Re
 ### Sécurité Checkov
 - **Durcissements appliqués dans `modules/application` :** chiffrement du volume EBS racine, IMDSv2 obligatoire (`http_tokens = "required"`), `ebs_optimized = true`, trafic sortant restreint aux ports utiles à `dnf` (80, 443, 53).
 - **Exceptions documentées (`# checkov:skip=...`) :** `CKV_TF_1` (module officiel du Terraform Registry versionné `~> 6.0`), `CKV_AWS_260` et `CKV_AWS_88` (serveur Nginx HTTP public imposé par l'architecture), `CKV_AWS_126` (coût CloudWatch), `CKV2_AWS_41` (pas d'accès API AWS + restrictions IAM du Learner Lab).
+
+## Déploiement continu, protection de `main` et sécurité (Fiche 4)
+
+### Workflow CD (`.github/workflows/terraform-cd.yml`)
+- Déclenché automatiquement à chaque fusion sur `main` (`concurrency` activé avec `cancel-in-progress: false` pour protéger l'état S3).
+- Enchaîne pour chaque environnement `network` puis `application` (`needs:`) : `terraform init`, `terraform plan -out=tfplan`, affichage du plan dans `$GITHUB_STEP_SUMMARY`, archivage de `tfplan` en artefact (rétention limitée à **5 jours**), `terraform apply tfplan`, puis export des outputs.
+- **Approbation manuelle (`trstringer/manual-approval`) :** conditionnée strictement à `env.ENVIRONMENT == 'prod'` (testée temporairement sur `dev` puis rétablie). `dev` et `staging` se déploient en continu sans pause.
+
+### Protection de `main` et durcissement
+- **Ruleset actif sur `main` :** commit direct bloqué, 1 approbation obligatoire par un pair (*peer review*) et succès requis du job de synthèse `Synthèse CI (alls-green)`.
+- **Moindre privilège :** `contents: read` uniquement sur les jobs `dev` et `staging` (`issues: write` réservé uniquement aux déploiements nécessitant l'approbation manuelle `prod`).
+- **GitHub Environments (`dev`, `staging`, `prod`) :** restreints à la branche `main` uniquement pour tracer et encadrer les déploiements. *(Note : en AWS réel, chaque environnement utiliserait un rôle IAM dédié via OIDC ; sur AWS Academy Learner Lab, les jetons temporaires de session restent centralisés dans les Repository Secrets.)*
+
+### Limites constatées des workflows statiques (préparation Fiche 5)
+L'ajout de l'environnement `staging` a nécessité :
+- L'ajout manuel de 2 chemins dans la matrice fixe de `.github/workflows/terraform-ci.yml`.
+- La duplication complète de 2 jobs (~160 lignes) dans `.github/workflows/terraform-cd.yml`.
+- Un déploiement en deux Pull Requests (`network` puis `application`) car la CI statique planifie tous les composants à chaque PR, même ceux non modifiés.
