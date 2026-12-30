@@ -1,0 +1,86 @@
+name: Terraform CI
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  terraform-ci:
+    name: CI (${{ matrix.component }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        component:
+          - terraform/environments/dev/network
+          - terraform/environments/dev/application
+
+    defaults:
+      run:
+        working-directory: ${{ matrix.component }}
+
+    steps:
+      - name: Récupération du code source
+        uses: actions/checkout@v4
+
+      - name: Configuration des identifiants AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: us-east-1
+
+      - name: Installation de Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.2"
+
+      - name: Vérification du formatage (terraform fmt)
+        id: fmt
+        continue-on-error: true
+        run: terraform fmt -check -recursive
+
+      - name: Initialisation (terraform init)
+        id: init
+        continue-on-error: true
+        run: terraform init -no-color
+
+      - name: Validation (terraform validate)
+        id: validate
+        continue-on-error: true
+        run: terraform validate -no-color
+
+      - name: Installation de Checkov
+        run: |
+          python3 -m venv /tmp/checkov-venv
+          /tmp/checkov-venv/bin/pip install --quiet checkov
+
+      - name: Analyse de sécurité (Checkov)
+        id: checkov
+        continue-on-error: true
+        run: /tmp/checkov-venv/bin/checkov -d . --framework terraform --compact --quiet
+
+      - name: Installation d'Infracost
+        uses: infracost/actions/setup@v3
+        with:
+          api-key: ${{ secrets.INFRACOST_API_KEY }}
+
+      - name: Estimation des coûts (Infracost)
+        id: infracost
+        continue-on-error: true
+        run: infracost breakdown --path . --format table
+
+      - name: Vérification finale (Phase 1)
+        run: |
+          if [ "${{ steps.fmt.outcome }}" != "success" ] || \
+             [ "${{ steps.init.outcome }}" != "success" ] || \
+             [ "${{ steps.validate.outcome }}" != "success" ] || \
+             [ "${{ steps.checkov.outcome }}" != "success" ]; then
+            echo "Au moins une étape obligatoire (fmt, init, validate ou Checkov) a échoué."
+            exit 1
+          fi
