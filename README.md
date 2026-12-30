@@ -32,3 +32,16 @@ Le code est découpé en deux composants indépendants (chacun avec son propre �
 
 - **Déploiement :** `network` puis `application`
 - **Destruction :** `application` puis `network`
+
+## Intégration continue — CI (Fiche 3)
+
+Le workflow `.github/workflows/terraform-ci.yml` se déclenche à chaque Pull Request vers `main` pour les composants de `dev` (`dev/network` et `dev/application`) :
+
+1. Vérification du formatage (`terraform fmt -check`), initialisation (`terraform init`) et validation (`terraform validate`).
+2. Génération du plan (`terraform plan`), analyse de sécurité statique (**Checkov**) et estimation des coûts (**Infracost**).
+3. Publication / mise à jour d'un commentaire récapitulatif par composant sur la Pull Request via `actions/github-script` (même en cas d'échec).
+4. Job de synthèse unique **`Synthèse CI (alls-green)`** via `re-actors/alls-green` (`if: always()`), destiné à protéger `main`.
+
+### Sécurité Checkov
+- **Durcissements appliqués dans `modules/application` :** chiffrement du volume EBS racine, IMDSv2 obligatoire (`http_tokens = "required"`), `ebs_optimized = true`, trafic sortant restreint aux ports utiles à `dnf` (80, 443, 53).
+- **Exceptions documentées (`# checkov:skip=...`) :** `CKV_TF_1` (module officiel du Terraform Registry versionné `~> 6.0`), `CKV_AWS_260` et `CKV_AWS_88` (serveur Nginx HTTP public imposé par l'architecture), `CKV_AWS_126` (coût CloudWatch), `CKV2_AWS_41` (pas d'accès API AWS + restrictions IAM du Learner Lab).
