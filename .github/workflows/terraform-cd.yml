@@ -69,7 +69,7 @@ jobs:
           retention-days: 5
 
       - name: Approbation manuelle du déploiement (prod uniquement)
-        if: env.ENVIRONMENT == 'prod' || env.ENVIRONMENT == 'dev'
+        if: env.ENVIRONMENT == 'prod'
         timeout-minutes: 10
         uses: trstringer/manual-approval@v1
         with:
@@ -155,7 +155,7 @@ jobs:
           retention-days: 5
 
       - name: Approbation manuelle du déploiement (prod uniquement)
-        if: env.ENVIRONMENT == 'prod' || env.ENVIRONMENT == 'dev'
+        if: env.ENVIRONMENT == 'prod'
         timeout-minutes: 10
         uses: trstringer/manual-approval@v1
         with:
