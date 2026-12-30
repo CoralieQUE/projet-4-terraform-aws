@@ -1,4 +1,5 @@
 module "vpc" {
+  # checkov:skip=CKV_TF_1:Utilisation du Terraform Registry officiel avec contrainte de version (~> 6.0)
   source  = "terraform-aws-modules/vpc/aws"
   version = "~> 6.0"
 

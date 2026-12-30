@@ -3,6 +3,7 @@ data "aws_ssm_parameter" "al2023_ami" {
 }
 
 resource "aws_security_group" "web" {
+  # checkov:skip=CKV_AWS_260:Architecture imposee sans ALB ni HTTPS - Nginx expose en HTTP (port 80)
   name        = "${var.project}-${var.env}-web-sg"
   description = "Autorise uniquement le trafic HTTP entrant vers le serveur web Nginx"
   vpc_id      = var.vpc_id
@@ -53,6 +54,9 @@ resource "aws_security_group" "web" {
 }
 
 resource "aws_instance" "web" {
+  # checkov:skip=CKV_AWS_88:Architecture imposee - instance EC2 en sous-reseau public avec DNS public requis
+  # checkov:skip=CKV_AWS_126:Monitoring detaille CloudWatch desactive pour maitriser les couts Learner Lab
+  # checkov:skip=CKV2_AWS_41:Aucun acces API AWS requis par Nginx et creation de roles IAM restreinte en Learner Lab
   ami                         = data.aws_ssm_parameter.al2023_ami.value
   instance_type               = var.instance_type
   subnet_id                   = var.subnet_id
