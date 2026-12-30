@@ -1,3 +1,5 @@
+# test scenario 4.7 dev/network
+
 variable "project" {
   description = "Nom du projet utilisé comme préfixe de nommage des ressources"
   type        = string
