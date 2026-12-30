@@ -16,9 +16,6 @@ jobs:
   deploy-dev-network:
     name: CD (terraform/environments/dev/network)
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      issues: write
     env:
       ENVIRONMENT: dev
       COMPONENT: terraform/environments/dev/network
@@ -102,9 +99,6 @@ jobs:
     name: CD (terraform/environments/dev/application)
     needs: deploy-dev-network
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      issues: write
     env:
       ENVIRONMENT: dev
       COMPONENT: terraform/environments/dev/application
@@ -190,9 +184,6 @@ jobs:
   deploy-staging-network:
     name: CD (terraform/environments/staging/network)
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      issues: write
     env:
       ENVIRONMENT: staging
       COMPONENT: terraform/environments/staging/network
@@ -276,9 +267,6 @@ jobs:
     name: CD (terraform/environments/staging/application)
     needs: deploy-staging-network
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      issues: write
     env:
       ENVIRONMENT: staging
       COMPONENT: terraform/environments/staging/application
