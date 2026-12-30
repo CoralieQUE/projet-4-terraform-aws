@@ -13,15 +13,80 @@ permissions:
   contents: read
 
 jobs:
-  deploy-dev-network:
-    name: CD (terraform/environments/dev/network)
+  detect:
+    name: Détection des composants à déployer
     runs-on: ubuntu-latest
-    env:
-      ENVIRONMENT: dev
-      COMPONENT: terraform/environments/dev/network
-    defaults:
-      run:
-        working-directory: terraform/environments/dev/network
+    outputs:
+      targets: ${{ steps.detect.outputs.targets }}
+      has_changes: ${{ steps.detect.outputs.has_changes }}
+
+    steps:
+      - name: Récupération de l'historique Git
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Identifier les environnements et composants modifiés (JSON)
+        id: detect
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'EOF'
+          import glob, json, os, subprocess
+
+          before_sha = os.environ.get("BEFORE_SHA", "")
+          after_sha = os.environ.get("AFTER_SHA", "HEAD")
+
+          if not before_sha or set(before_sha) == {"0"}:
+              diff_range = ["HEAD~1", after_sha]
+          else:
+              diff_range = [before_sha, after_sha]
+
+          diff = subprocess.check_output(
+              ["git", "diff", "--name-only", *diff_range],
+              text=True,
+          ).splitlines()
+
+          envs = {}
+          for path in diff:
+              parts = path.split("/")
+              if len(parts) >= 4 and parts[0] == "terraform" and parts[1] == "environments":
+                  env_name, comp_name = parts[2], parts[3]
+                  comp_dir = f"terraform/environments/{env_name}/{comp_name}"
+                  if os.path.isdir(comp_dir) and glob.glob(f"{comp_dir}/*.tf"):
+                      envs.setdefault(
+                          env_name,
+                          {"env": env_name, "has_network": False, "has_application": False},
+                      )
+                      if comp_name == "network":
+                          envs[env_name]["has_network"] = True
+                      elif comp_name == "application":
+                          envs[env_name]["has_application"] = True
+
+          targets = [envs[k] for k in sorted(envs.keys())]
+          has_changes = "true" if targets else "false"
+          print("Fichiers modifiés :", diff)
+          print("Cibles CD détectées (JSON) :", json.dumps(targets))
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"targets={json.dumps(targets)}\n")
+              out.write(f"has_changes={has_changes}\n")
+          EOF
+
+  terraform-cd:
+    name: CD (${{ matrix.target.env }})
+    needs: detect
+    if: needs.detect.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    environment: ${{ matrix.target.env }}
+    permissions:
+      contents: read
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.detect.outputs.targets) }}
 
     steps:
       - name: Récupération du code source
@@ -41,14 +106,18 @@ jobs:
           terraform_version: "1.17.2"
           terraform_wrapper: false
 
-      - name: Initialisation (terraform init)
+      - name: "[network] Initialisation (terraform init)"
+        if: matrix.target.has_network == true
+        working-directory: terraform/environments/${{ matrix.target.env }}/network
         run: terraform init -no-color -input=false
 
-      - name: Génération et affichage du plan (terraform plan -out)
+      - name: "[network] Génération et affichage du plan (terraform plan -out)"
+        if: matrix.target.has_network == true
+        working-directory: terraform/environments/${{ matrix.target.env }}/network
         run: |
           terraform plan -out=tfplan -no-color -input=false
           {
-            echo "### Terraform Plan — \`${COMPONENT}\`"
+            echo "### Terraform Plan — \`terraform/environments/${{ matrix.target.env }}/network\`"
             echo ""
             echo "<details><summary>Afficher le plan enregistré (tfplan)</summary>"
             echo ""
@@ -58,80 +127,60 @@ jobs:
             echo "</details>"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Conservation du plan comme artefact (durée limitée)
+      - name: "[network] Conservation du plan comme artefact (durée limitée)"
+        if: matrix.target.has_network == true
         uses: actions/upload-artifact@v4
         with:
-          name: tfplan-dev-network-${{ github.run_id }}
-          path: terraform/environments/dev/network/tfplan
+          name: tfplan-${{ matrix.target.env }}-network-${{ github.run_id }}
+          path: terraform/environments/${{ matrix.target.env }}/network/tfplan
           retention-days: 5
 
-      - name: Approbation manuelle du déploiement (prod uniquement)
-        if: env.ENVIRONMENT == 'prod'
+      - name: "[network] Approbation manuelle du déploiement (prod uniquement)"
+        if: matrix.target.has_network == true && matrix.target.env == 'prod'
         timeout-minutes: 10
         uses: trstringer/manual-approval@v1
         with:
           secret: ${{ github.token }}
           approvers: CoralieQUE
           minimum-approvals: 1
-          issue-title: "[Approbation CD] Déploiement de terraform/environments/dev/network"
+          issue-title: "[Approbation CD] Déploiement de terraform/environments/${{ matrix.target.env }}/network"
           issue-body: |
-            Demande d'approbation pour déployer **terraform/environments/dev/network** (environnement : `dev`).
+            Demande d'approbation pour déployer **terraform/environments/${{ matrix.target.env }}/network** (environnement : `${{ matrix.target.env }}`).
 
             - **Commit :** `${{ github.sha }}`
             - **Exécution & plan :** ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
-            Consultez le plan dans le résumé du workflow (ou l'artefact `tfplan-dev-network-${{ github.run_id }}`), puis répondez `approved` pour lancer `terraform apply` ou `denied` pour annuler.
+            Consultez le plan dans le résumé du workflow (ou l'artefact `tfplan-${{ matrix.target.env }}-network-${{ github.run_id }}`), puis répondez `approved` pour lancer `terraform apply` ou `denied` pour annuler.
 
-      - name: Déploiement à partir du plan enregistré (terraform apply)
+      - name: "[network] Déploiement à partir du plan enregistré (terraform apply)"
+        if: matrix.target.has_network == true
+        working-directory: terraform/environments/${{ matrix.target.env }}/network
         run: terraform apply -auto-approve -no-color -input=false tfplan
 
-      - name: Vérification et sauvegarde des outputs dans le résumé
+      - name: "[network] Vérification et sauvegarde des outputs dans le résumé"
+        if: matrix.target.has_network == true
+        working-directory: terraform/environments/${{ matrix.target.env }}/network
         run: |
           {
-            echo "### Résultat du déploiement — \`${COMPONENT}\`"
+            echo "### Résultat du déploiement — \`terraform/environments/${{ matrix.target.env }}/network\`"
             echo ""
             echo '```hcl'
             terraform output -no-color
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-  deploy-dev-application:
-    name: CD (terraform/environments/dev/application)
-    needs: deploy-dev-network
-    runs-on: ubuntu-latest
-    env:
-      ENVIRONMENT: dev
-      COMPONENT: terraform/environments/dev/application
-    defaults:
-      run:
-        working-directory: terraform/environments/dev/application
-
-    steps:
-      - name: Récupération du code source
-        uses: actions/checkout@v4
-
-      - name: Configuration des identifiants AWS
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
-          aws-region: us-east-1
-
-      - name: Installation de Terraform
-        uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_version: "1.17.2"
-          terraform_wrapper: false
-
-      - name: Initialisation (terraform init)
+      - name: "[application] Initialisation (terraform init)"
+        if: matrix.target.has_application == true
+        working-directory: terraform/environments/${{ matrix.target.env }}/application
         run: terraform init -no-color -input=false
 
-      - name: Génération et affichage du plan (terraform plan -out)
+      - name: "[application] Génération et affichage du plan (terraform plan -out)"
+        if: matrix.target.has_application == true
+        working-directory: terraform/environments/${{ matrix.target.env }}/application
         run: |
           terraform plan -out=tfplan -no-color -input=false
           {
-            echo "### Terraform Plan — \`${COMPONENT}\`"
+            echo "### Terraform Plan — \`terraform/environments/${{ matrix.target.env }}/application\`"
             echo ""
             echo "<details><summary>Afficher le plan enregistré (tfplan)</summary>"
             echo ""
@@ -141,206 +190,43 @@ jobs:
             echo "</details>"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Conservation du plan comme artefact (durée limitée)
+      - name: "[application] Conservation du plan comme artefact (durée limitée)"
+        if: matrix.target.has_application == true
         uses: actions/upload-artifact@v4
         with:
-          name: tfplan-dev-application-${{ github.run_id }}
-          path: terraform/environments/dev/application/tfplan
+          name: tfplan-${{ matrix.target.env }}-application-${{ github.run_id }}
+          path: terraform/environments/${{ matrix.target.env }}/application/tfplan
           retention-days: 5
 
-      - name: Approbation manuelle du déploiement (prod uniquement)
-        if: env.ENVIRONMENT == 'prod'
+      - name: "[application] Approbation manuelle du déploiement (prod uniquement)"
+        if: matrix.target.has_application == true && matrix.target.env == 'prod'
         timeout-minutes: 10
         uses: trstringer/manual-approval@v1
         with:
           secret: ${{ github.token }}
           approvers: CoralieQUE
           minimum-approvals: 1
-          issue-title: "[Approbation CD] Déploiement de terraform/environments/dev/application"
+          issue-title: "[Approbation CD] Déploiement de terraform/environments/${{ matrix.target.env }}/application"
           issue-body: |
-            Demande d'approbation pour déployer **terraform/environments/dev/application** (environnement : `dev`).
+            Demande d'approbation pour déployer **terraform/environments/${{ matrix.target.env }}/application** (environnement : `${{ matrix.target.env }}`).
 
             - **Commit :** `${{ github.sha }}`
             - **Exécution & plan :** ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
-            Consultez le plan dans le résumé du workflow (ou l'artefact `tfplan-dev-application-${{ github.run_id }}`), puis répondez `approved` pour lancer `terraform apply` ou `denied` pour annuler.
+            Consultez le plan dans le résumé du workflow (ou l'artefact `tfplan-${{ matrix.target.env }}-application-${{ github.run_id }}`), puis répondez `approved` pour lancer `terraform apply` ou `denied` pour annuler.
 
-      - name: Déploiement à partir du plan enregistré (terraform apply)
+      - name: "[application] Déploiement à partir du plan enregistré (terraform apply)"
+        if: matrix.target.has_application == true
+        working-directory: terraform/environments/${{ matrix.target.env }}/application
         run: terraform apply -auto-approve -no-color -input=false tfplan
 
-      - name: Vérification et sauvegarde des outputs dans le résumé
+      - name: "[application] Vérification et sauvegarde des outputs dans le résumé"
+        if: matrix.target.has_application == true
+        working-directory: terraform/environments/${{ matrix.target.env }}/application
         run: |
           APP_URL=$(terraform output -raw application_url)
           {
-            echo "### Résultat du déploiement — \`${COMPONENT}\`"
-            echo ""
-            echo "- **URL Nginx :** ${APP_URL}"
-            echo ""
-            echo '```hcl'
-            terraform output -no-color
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  deploy-staging-network:
-    name: CD (terraform/environments/staging/network)
-    runs-on: ubuntu-latest
-    env:
-      ENVIRONMENT: staging
-      COMPONENT: terraform/environments/staging/network
-    defaults:
-      run:
-        working-directory: terraform/environments/staging/network
-
-    steps:
-      - name: Récupération du code source
-        uses: actions/checkout@v4
-
-      - name: Configuration des identifiants AWS
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
-          aws-region: us-east-1
-
-      - name: Installation de Terraform
-        uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_version: "1.17.2"
-          terraform_wrapper: false
-
-      - name: Initialisation (terraform init)
-        run: terraform init -no-color -input=false
-
-      - name: Génération et affichage du plan (terraform plan -out)
-        run: |
-          terraform plan -out=tfplan -no-color -input=false
-          {
-            echo "### Terraform Plan — \`${COMPONENT}\`"
-            echo ""
-            echo "<details><summary>Afficher le plan enregistré (tfplan)</summary>"
-            echo ""
-            echo '```hcl'
-            terraform show -no-color tfplan
-            echo '```'
-            echo "</details>"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Conservation du plan comme artefact (durée limitée)
-        uses: actions/upload-artifact@v4
-        with:
-          name: tfplan-staging-network-${{ github.run_id }}
-          path: terraform/environments/staging/network/tfplan
-          retention-days: 5
-
-      - name: Approbation manuelle du déploiement (prod uniquement)
-        if: env.ENVIRONMENT == 'prod'
-        timeout-minutes: 10
-        uses: trstringer/manual-approval@v1
-        with:
-          secret: ${{ github.token }}
-          approvers: CoralieQUE
-          minimum-approvals: 1
-          issue-title: "[Approbation CD] Déploiement de terraform/environments/staging/network"
-          issue-body: |
-            Demande d'approbation pour déployer **terraform/environments/staging/network** (environnement : `staging`).
-
-            - **Commit :** `${{ github.sha }}`
-            - **Exécution & plan :** ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-
-            Consultez le plan dans le résumé du workflow (ou l'artefact `tfplan-staging-network-${{ github.run_id }}`), puis répondez `approved` pour lancer `terraform apply` ou `denied` pour annuler.
-
-      - name: Déploiement à partir du plan enregistré (terraform apply)
-        run: terraform apply -auto-approve -no-color -input=false tfplan
-
-      - name: Vérification et sauvegarde des outputs dans le résumé
-        run: |
-          {
-            echo "### Résultat du déploiement — \`${COMPONENT}\`"
-            echo ""
-            echo '```hcl'
-            terraform output -no-color
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  deploy-staging-application:
-    name: CD (terraform/environments/staging/application)
-    needs: deploy-staging-network
-    runs-on: ubuntu-latest
-    env:
-      ENVIRONMENT: staging
-      COMPONENT: terraform/environments/staging/application
-    defaults:
-      run:
-        working-directory: terraform/environments/staging/application
-
-    steps:
-      - name: Récupération du code source
-        uses: actions/checkout@v4
-
-      - name: Configuration des identifiants AWS
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
-          aws-region: us-east-1
-
-      - name: Installation de Terraform
-        uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_version: "1.17.2"
-          terraform_wrapper: false
-
-      - name: Initialisation (terraform init)
-        run: terraform init -no-color -input=false
-
-      - name: Génération et affichage du plan (terraform plan -out)
-        run: |
-          terraform plan -out=tfplan -no-color -input=false
-          {
-            echo "### Terraform Plan — \`${COMPONENT}\`"
-            echo ""
-            echo "<details><summary>Afficher le plan enregistré (tfplan)</summary>"
-            echo ""
-            echo '```hcl'
-            terraform show -no-color tfplan
-            echo '```'
-            echo "</details>"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Conservation du plan comme artefact (durée limitée)
-        uses: actions/upload-artifact@v4
-        with:
-          name: tfplan-staging-application-${{ github.run_id }}
-          path: terraform/environments/staging/application/tfplan
-          retention-days: 5
-
-      - name: Approbation manuelle du déploiement (prod uniquement)
-        if: env.ENVIRONMENT == 'prod'
-        timeout-minutes: 10
-        uses: trstringer/manual-approval@v1
-        with:
-          secret: ${{ github.token }}
-          approvers: CoralieQUE
-          minimum-approvals: 1
-          issue-title: "[Approbation CD] Déploiement de terraform/environments/staging/application"
-          issue-body: |
-            Demande d'approbation pour déployer **terraform/environments/staging/application** (environnement : `staging`).
-
-            - **Commit :** `${{ github.sha }}`
-            - **Exécution & plan :** ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-
-            Consultez le plan dans le résumé du workflow (ou l'artefact `tfplan-staging-application-${{ github.run_id }}`), puis répondez `approved` pour lancer `terraform apply` ou `denied` pour annuler.
-
-      - name: Déploiement à partir du plan enregistré (terraform apply)
-        run: terraform apply -auto-approve -no-color -input=false tfplan
-
-      - name: Vérification et sauvegarde des outputs dans le résumé
-        run: |
-          APP_URL=$(terraform output -raw application_url)
-          {
-            echo "### Résultat du déploiement — \`${COMPONENT}\`"
+            echo "### Résultat du déploiement — \`terraform/environments/${{ matrix.target.env }}/application\`"
             echo ""
             echo "- **URL Nginx :** ${APP_URL}"
             echo ""
